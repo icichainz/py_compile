@@ -803,6 +803,7 @@ require github.com/kluctl/go-embed-python v0.0.0-3.13.1-20241219-1
 }
 
 // generateStandaloneStub generates the Go program with embedded Python runtime
+// Includes VFS caching and parallel extraction for improved startup performance
 func (c *Compiler) generateStandaloneStub(config *ProjectConfig) string {
 	// Build environment variables string
 	envSetup := ""
@@ -815,12 +816,16 @@ func (c *Compiler) generateStandaloneStub(config *ProjectConfig) string {
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sync"
 
 	"github.com/kluctl/go-embed-python/python"
 )
@@ -831,19 +836,36 @@ var vfsData []byte
 func main() {
 	// Set up environment variables from config
 %s
-	// Create temporary directory for extraction
-	tmpDir, err := os.MkdirTemp("", "pycompile-*")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error creating temp directory: %%v\n", err)
-		os.Exit(1)
-	}
-	defer os.RemoveAll(tmpDir)
+	// Determine extraction directory (cached or temp)
+	var extractDir string
+	var cleanup func()
 
-	// Extract VFS
-	if err := extractZip(vfsData, tmpDir); err != nil {
-		fmt.Fprintf(os.Stderr, "Error extracting VFS: %%v\n", err)
-		os.Exit(1)
+	if shouldUseCache() {
+		extractDir = getCacheDir()
+		if !isCacheValid(extractDir) {
+			fmt.Fprintln(os.Stderr, "Extracting application files (first run)...")
+			if err := extractZipParallel(vfsData, extractDir); err != nil {
+				fmt.Fprintf(os.Stderr, "Error extracting VFS: %%v\n", err)
+				os.Exit(1)
+			}
+			writeMarkerFile(extractDir)
+		}
+		cleanup = func() {} // No cleanup for cached extraction
+	} else {
+		// Use temp directory when caching is disabled
+		var err error
+		extractDir, err = os.MkdirTemp("", "pycompile-*")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error creating temp directory: %%v\n", err)
+			os.Exit(1)
+		}
+		cleanup = func() { os.RemoveAll(extractDir) }
+		if err := extractZipParallel(vfsData, extractDir); err != nil {
+			fmt.Fprintf(os.Stderr, "Error extracting VFS: %%v\n", err)
+			os.Exit(1)
+		}
 	}
+	defer cleanup()
 
 	// Initialize embedded Python (no system Python required!)
 	ep, err := python.NewEmbeddedPython("pycompile")
@@ -853,7 +875,7 @@ func main() {
 	}
 
 	// Build the Python command
-	entryPoint := filepath.Join(tmpDir, %q)
+	entryPoint := filepath.Join(extractDir, %q)
 	args := append([]string{entryPoint}, os.Args[1:]...)
 	cmd, err := ep.PythonCmd(args...)
 	if err != nil {
@@ -864,7 +886,7 @@ func main() {
 	// Use current working directory for data persistence (SQLite, etc.)
 	cwd, cwdErr := os.Getwd()
 	if cwdErr != nil {
-		cwd = tmpDir
+		cwd = extractDir
 	}
 	cmd.Dir = cwd
 	cmd.Stdin = os.Stdin
@@ -872,8 +894,8 @@ func main() {
 	cmd.Stderr = os.Stderr
 
 	// Set PYTHONPATH to include extracted files and site-packages
-	pythonPath := tmpDir
-	if sp := filepath.Join(tmpDir, "site-packages"); dirExists(sp) {
+	pythonPath := extractDir
+	if sp := filepath.Join(extractDir, "site-packages"); dirExists(sp) {
 		pythonPath = sp + string(os.PathListSeparator) + pythonPath
 	}
 	cmd.Env = append(os.Environ(), "PYTHONPATH="+pythonPath)
@@ -887,44 +909,142 @@ func main() {
 	}
 }
 
-func extractZip(data []byte, destDir string) error {
+// shouldUseCache checks if caching should be used (default: yes)
+func shouldUseCache() bool {
+	for _, arg := range os.Args {
+		if arg == "--pycompile-no-cache" {
+			return false
+		}
+	}
+	return true
+}
+
+// getCacheDir returns the cache directory path based on VFS content hash
+func getCacheDir() string {
+	// Compute SHA256 hash of VFS data for cache key
+	hash := sha256.Sum256(vfsData)
+	hashStr := hex.EncodeToString(hash[:])[:16] // Use first 16 chars
+
+	// Use XDG_CACHE_HOME if set, otherwise ~/.cache
+	cacheBase := os.Getenv("XDG_CACHE_HOME")
+	if cacheBase == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			// Fallback to temp if home dir unavailable
+			return filepath.Join(os.TempDir(), "pycompile-cache", hashStr)
+		}
+		cacheBase = filepath.Join(home, ".cache")
+	}
+
+	return filepath.Join(cacheBase, "pycompile", hashStr)
+}
+
+// isCacheValid checks if a valid cache exists
+func isCacheValid(cacheDir string) bool {
+	marker := filepath.Join(cacheDir, ".pycompile-cache")
+	_, err := os.Stat(marker)
+	return err == nil
+}
+
+// writeMarkerFile writes a marker file to indicate successful extraction
+func writeMarkerFile(cacheDir string) error {
+	marker := filepath.Join(cacheDir, ".pycompile-cache")
+	return os.WriteFile(marker, []byte("v1"), 0644)
+}
+
+// extractZipParallel extracts zip data to destDir using parallel workers
+func extractZipParallel(data []byte, destDir string) error {
 	reader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return err
 	}
 
+	// Phase 1: Create all directories first (sequential to avoid races)
 	for _, file := range reader.File {
-		path := filepath.Join(destDir, file.Name)
-
 		if file.FileInfo().IsDir() {
-			os.MkdirAll(path, 0755)
-			continue
-		}
-
-		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			return err
-		}
-
-		destFile, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, file.Mode())
-		if err != nil {
-			return err
-		}
-
-		srcFile, err := file.Open()
-		if err != nil {
-			destFile.Close()
-			return err
-		}
-
-		_, err = io.Copy(destFile, srcFile)
-		srcFile.Close()
-		destFile.Close()
-		if err != nil {
-			return err
+			path := filepath.Join(destDir, file.Name)
+			if err := os.MkdirAll(path, 0755); err != nil {
+				return err
+			}
 		}
 	}
 
-	return nil
+	// Collect files to extract
+	var files []*zip.File
+	for _, file := range reader.File {
+		if !file.FileInfo().IsDir() {
+			files = append(files, file)
+		}
+	}
+
+	if len(files) == 0 {
+		return nil
+	}
+
+	// Phase 2: Extract files in parallel
+	workers := runtime.NumCPU()
+	if workers > 8 {
+		workers = 8 // Cap at 8 to avoid too many open files
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	fileChan := make(chan *zip.File, len(files))
+	var wg sync.WaitGroup
+	var extractErr error
+	var errMu sync.Mutex
+
+	// Start workers
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for file := range fileChan {
+				if err := extractFile(file, destDir); err != nil {
+					errMu.Lock()
+					if extractErr == nil {
+						extractErr = err
+					}
+					errMu.Unlock()
+				}
+			}
+		}()
+	}
+
+	// Send files to workers
+	for _, file := range files {
+		fileChan <- file
+	}
+	close(fileChan)
+	wg.Wait()
+
+	return extractErr
+}
+
+// extractFile extracts a single file from the zip
+func extractFile(file *zip.File, destDir string) error {
+	path := filepath.Join(destDir, file.Name)
+
+	// Ensure parent directory exists
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+
+	destFile, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, file.Mode())
+	if err != nil {
+		return err
+	}
+	defer destFile.Close()
+
+	srcFile, err := file.Open()
+	if err != nil {
+		return err
+	}
+	defer srcFile.Close()
+
+	_, err = io.Copy(destFile, srcFile)
+	return err
 }
 
 func dirExists(path string) bool {
