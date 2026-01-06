@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/climate/py_compile/pkg/embedded"
 	"github.com/climate/py_compile/pkg/vfs"
 )
 
@@ -265,16 +267,24 @@ func (c *Compiler) InstallDependenciesWithEmbeddedPython(ctx context.Context, co
 	}
 	defer os.RemoveAll(pipInstallerDir)
 
-	// Generate the pip installer Go program that bootstraps pip via get-pip.py
+	// Encode get-pip.py as base64 to embed in the generated Go program
+	getPipB64 := base64.StdEncoding.EncodeToString(embedded.GetPipPy)
+
+	// Generate the pip installer Go program that uses embedded get-pip.py
 	pipInstallerCode := fmt.Sprintf(`package main
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 
 	"github.com/kluctl/go-embed-python/python"
 )
+
+// Embedded get-pip.py (base64 encoded)
+var getPipB64 = %q
 
 func main() {
 	ep, err := python.NewEmbeddedPython("pycompile-pip")
@@ -283,33 +293,39 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Bootstrap pip using get-pip.py (embedded Python doesn't include pip)
-	fmt.Println("   Bootstrapping pip in embedded Python...")
-	bootstrapCmd, err := ep.PythonCmd("-c", ` + "`" + `
-import urllib.request
-import sys
-import os
-import tempfile
+	// Check if pip is already installed (cached from previous run)
+	checkCmd, _ := ep.PythonCmd("-m", "pip", "--version")
+	if checkCmd.Run() != nil {
+		// pip not installed, bootstrap it using embedded get-pip.py
+		fmt.Println("   Bootstrapping pip in embedded Python (first run)...")
 
-# Download get-pip.py
-url = "https://bootstrap.pypa.io/get-pip.py"
-get_pip_path = os.path.join(tempfile.gettempdir(), "get-pip.py")
-print(f"   Downloading {url}...")
-urllib.request.urlretrieve(url, get_pip_path)
+		// Decode and write get-pip.py to temp location
+		getPipData, err := base64.StdEncoding.DecodeString(getPipB64)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error decoding get-pip.py: %%v\n", err)
+			os.Exit(1)
+		}
 
-# Execute get-pip.py
-print("   Installing pip...")
-exec(open(get_pip_path).read())
-` + "`" + `)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error creating bootstrap command: %%v\n", err)
-		os.Exit(1)
-	}
-	bootstrapCmd.Stdout = os.Stdout
-	bootstrapCmd.Stderr = os.Stderr
-	if err := bootstrapCmd.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to bootstrap pip: %%v\n", err)
-		os.Exit(1)
+		getPipPath := filepath.Join(os.TempDir(), "pycompile-get-pip.py")
+		if err := os.WriteFile(getPipPath, getPipData, 0644); err != nil {
+			fmt.Fprintf(os.Stderr, "Error writing get-pip.py: %%v\n", err)
+			os.Exit(1)
+		}
+
+		// Run get-pip.py with embedded Python
+		bootstrapCmd, err := ep.PythonCmd(getPipPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error creating bootstrap command: %%v\n", err)
+			os.Exit(1)
+		}
+		bootstrapCmd.Stdout = os.Stdout
+		bootstrapCmd.Stderr = os.Stderr
+		if err := bootstrapCmd.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to bootstrap pip: %%v\n", err)
+			os.Exit(1)
+		}
+	} else {
+		fmt.Println("   Using cached pip installation...")
 	}
 
 	// Now run pip install with the embedded Python
@@ -336,7 +352,7 @@ exec(open(get_pip_path).read())
 		os.Exit(1)
 	}
 }
-`, reqFile, sitePackages)
+`, getPipB64, reqFile, sitePackages)
 
 	// Write the pip installer program
 	if err := os.WriteFile(filepath.Join(pipInstallerDir, "main.go"), []byte(pipInstallerCode), 0644); err != nil {
