@@ -196,7 +196,7 @@ func (c *Compiler) addProjectFiles(projectDir string, config *ProjectConfig) err
 	})
 }
 
-// InstallDependencies installs Python dependencies
+// InstallDependencies installs Python dependencies using system pip
 func (c *Compiler) InstallDependencies(ctx context.Context, config *ProjectConfig, targetDir string) error {
 	if len(config.Dependencies) == 0 {
 		return nil
@@ -231,6 +231,167 @@ func (c *Compiler) InstallDependencies(ctx context.Context, config *ProjectConfi
 	}
 
 	// Add installed packages to VFS
+	return c.addSitePackagesToVFS(targetDir, sitePackages)
+}
+
+// InstallDependenciesWithEmbeddedPython installs dependencies using the embedded Python's pip
+// This ensures native extensions are compiled for the correct Python version (3.13.1)
+func (c *Compiler) InstallDependenciesWithEmbeddedPython(ctx context.Context, config *ProjectConfig, targetDir string) error {
+	if len(config.Dependencies) == 0 {
+		return nil
+	}
+
+	if c.verbose {
+		fmt.Println("   Installing dependencies with embedded Python 3.13...")
+	}
+
+	// Create a temporary requirements file
+	reqFile := filepath.Join(targetDir, "requirements.txt")
+	reqContent := strings.Join(config.Dependencies, "\n")
+	if err := os.WriteFile(reqFile, []byte(reqContent), 0644); err != nil {
+		return err
+	}
+
+	// Create site-packages directory
+	sitePackages := filepath.Join(targetDir, "site-packages")
+	if err := os.MkdirAll(sitePackages, 0755); err != nil {
+		return err
+	}
+
+	// Create a temporary Go program that uses go-embed-python to run pip
+	pipInstallerDir, err := os.MkdirTemp("", "pycompile-pip-installer-*")
+	if err != nil {
+		return fmt.Errorf("failed to create pip installer directory: %w", err)
+	}
+	defer os.RemoveAll(pipInstallerDir)
+
+	// Generate the pip installer Go program that bootstraps pip via get-pip.py
+	pipInstallerCode := fmt.Sprintf(`package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+
+	"github.com/kluctl/go-embed-python/python"
+)
+
+func main() {
+	ep, err := python.NewEmbeddedPython("pycompile-pip")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error initializing embedded Python: %%v\n", err)
+		os.Exit(1)
+	}
+
+	// Bootstrap pip using get-pip.py (embedded Python doesn't include pip)
+	fmt.Println("   Bootstrapping pip in embedded Python...")
+	bootstrapCmd, err := ep.PythonCmd("-c", ` + "`" + `
+import urllib.request
+import sys
+import os
+import tempfile
+
+# Download get-pip.py
+url = "https://bootstrap.pypa.io/get-pip.py"
+get_pip_path = os.path.join(tempfile.gettempdir(), "get-pip.py")
+print(f"   Downloading {url}...")
+urllib.request.urlretrieve(url, get_pip_path)
+
+# Execute get-pip.py
+print("   Installing pip...")
+exec(open(get_pip_path).read())
+` + "`" + `)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error creating bootstrap command: %%v\n", err)
+		os.Exit(1)
+	}
+	bootstrapCmd.Stdout = os.Stdout
+	bootstrapCmd.Stderr = os.Stderr
+	if err := bootstrapCmd.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to bootstrap pip: %%v\n", err)
+		os.Exit(1)
+	}
+
+	// Now run pip install with the embedded Python
+	fmt.Println("   Installing packages with embedded Python 3.13 pip...")
+	cmd, err := ep.PythonCmd("-m", "pip", "install",
+		"-r", %q,
+		"--target", %q,
+		"--no-compile",
+		"--disable-pip-version-check",
+	)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error creating pip command: %%v\n", err)
+		os.Exit(1)
+	}
+
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	if err := cmd.Run(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			os.Exit(exitErr.ExitCode())
+		}
+		fmt.Fprintf(os.Stderr, "pip install failed: %%v\n", err)
+		os.Exit(1)
+	}
+}
+`, reqFile, sitePackages)
+
+	// Write the pip installer program
+	if err := os.WriteFile(filepath.Join(pipInstallerDir, "main.go"), []byte(pipInstallerCode), 0644); err != nil {
+		return err
+	}
+
+	// Write go.mod for pip installer
+	goModContent := `module pycompile_pip_installer
+
+go 1.22
+
+require github.com/kluctl/go-embed-python v0.0.0-3.13.1-20241219-1
+`
+	if err := os.WriteFile(filepath.Join(pipInstallerDir, "go.mod"), []byte(goModContent), 0644); err != nil {
+		return err
+	}
+
+	// Run go mod tidy
+	tidyCmd := exec.CommandContext(ctx, "go", "mod", "tidy")
+	tidyCmd.Dir = pipInstallerDir
+	tidyCmd.Env = os.Environ()
+	if c.verbose {
+		tidyCmd.Stdout = os.Stdout
+		tidyCmd.Stderr = os.Stderr
+	}
+	if err := tidyCmd.Run(); err != nil {
+		return fmt.Errorf("go mod tidy failed for pip installer: %w", err)
+	}
+
+	// Run the pip installer (go run .)
+	runCmd := exec.CommandContext(ctx, "go", "run", ".")
+	runCmd.Dir = pipInstallerDir
+	runCmd.Env = os.Environ()
+
+	var stderr bytes.Buffer
+	if c.verbose {
+		runCmd.Stdout = os.Stdout
+		runCmd.Stderr = os.Stderr
+	} else {
+		runCmd.Stderr = &stderr
+	}
+
+	if err := runCmd.Run(); err != nil {
+		if !c.verbose {
+			return fmt.Errorf("pip install with embedded Python failed: %w\n%s", err, stderr.String())
+		}
+		return fmt.Errorf("pip install with embedded Python failed: %w", err)
+	}
+
+	// Add installed packages to VFS
+	return c.addSitePackagesToVFS(targetDir, sitePackages)
+}
+
+// addSitePackagesToVFS adds all files from site-packages to the VFS
+func (c *Compiler) addSitePackagesToVFS(targetDir, sitePackages string) error {
 	return filepath.Walk(sitePackages, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
 			return err
@@ -526,8 +687,9 @@ func (c *Compiler) CompileStandalone(ctx context.Context, config *ProjectConfig,
 	}
 	defer os.RemoveAll(buildDir)
 
-	// Install dependencies
-	if err := c.InstallDependencies(ctx, config, buildDir); err != nil {
+	// Install dependencies using embedded Python's pip
+	// This ensures native extensions are compatible with the embedded Python 3.13.1
+	if err := c.InstallDependenciesWithEmbeddedPython(ctx, config, buildDir); err != nil {
 		return nil, err
 	}
 

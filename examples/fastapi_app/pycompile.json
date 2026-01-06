@@ -1,6 +1,6 @@
 {
-  "name": "http-server-demo",
+  "name": "fastapi-demo",
   "version": "1.0.0",
   "entry": "main.py",
-  "dependencies": []
+  "dependencies": ["fastapi", "uvicorn"]
 }
