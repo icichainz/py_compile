@@ -1,0 +1,16 @@
+{
+  "name": "django-demo",
+  "version": "1.0.0",
+  "entry": "manage.py",
+  "dependencies": [
+    "django>=4.2"
+  ],
+  "assets": [
+    "templates/**/*",
+    "static/**/*",
+    "*.sqlite3"
+  ],
+  "env": {
+    "DJANGO_SETTINGS_MODULE": "mysite.settings"
+  }
+}
